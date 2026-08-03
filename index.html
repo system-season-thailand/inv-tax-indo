@@ -35,6 +35,7 @@
 
         <textarea id="dataInput" placeholder="Paste your data here"></textarea>
         <button onclick="playSoundEffect('click'); deleteTextAre()">Reset</button>
+        <button onclick="playSoundEffect('click'); openInvCompImportDropdown()">Import Inv Company</button>
 
     </div>
 
@@ -238,8 +239,7 @@
     </div>
 
     <div id="import_saved_data_from_database_id">
-        <button
-            onclick="playSoundEffect('click'); showOverlay('import_supabase_inv_tax_data_names_dropdown')">Import</button>
+        <button onclick="playSoundEffect('click'); openInvTaxImportDropdown()">Import Inv Tax</button>
     </div>
 
     <div id="import_saved_inv_comp_from_database_id">
@@ -326,6 +326,8 @@
 
 
 
+    <script src="inv-names-paged-loader.js"></script>
+    <script src="inv-comp-database.js"></script>
     <script src="inv-tax-database.js"></script>
     <script src="inv-tax-setup.js"></script>
 </body>
