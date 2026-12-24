@@ -1,24 +1,83 @@
 /* ==========================================================================
-   Paged loading of the names saved in a Supabase table.
+   Loading of every name saved in a Supabase table.
 
-   The newest names are shown as soon as they arrive (a small first page for
-   the fastest possible first paint), then the older ones keep loading in the
-   background into an array without touching the page, so the search bar
-   filters that array instead of waiting on further network requests.
+   This file is the same in all the INV apps, so a fix made in one of them can
+   simply be copied over the others.
 
-   The saved content itself is never held in memory, it is read from Supabase
-   only for the name the user picks.
+   Only the names are read to fill the list, never the saved invoices. Reading
+   the invoices too made every page of the list so heavy that Supabase gave up
+   on some of them, and the names of those pages were then reported as "No
+   matching data found." although they were saved.
+
+   Three things make sure that a saved name is always found:
+
+   1. The names are read in the order of the name itself, each page starting
+      right after the last name of the page before it, until the table has no
+      more names to give. So no name is skipped, whatever is saved meanwhile.
+   2. A request that fails is tried again, and the loading goes on from where
+      it stopped.
+   3. Every search is also asked to the table itself, so a name saved a moment
+      ago on another computer is found too, and "No matching data found." is
+      only ever shown when the table said so.
    ========================================================================== */
 
 
 
 
-/* How many names are shown right away, and how big every background page is.
-   A few background pages are asked for at once, so a big table does not take
-   long before the search bar can match against every saved name */
-const INV_NAMES_FIRST_PAGE_SIZE = 300;
-const INV_NAMES_BACKGROUND_PAGE_SIZE = 500;
-const INV_NAMES_BACKGROUND_PAGES_AT_ONCE = 3;
+/* How many of the newest names are read first, for the fastest possible first paint */
+const INV_NAMES_NEWEST_PAGE_SIZE = 300;
+
+/* How many names are read at once after that (Supabase never gives more than 1,000) */
+const INV_NAMES_PAGE_SIZE = 1000;
+
+/* How many names are put on the page at once, more of them follow while scrolling */
+const INV_NAMES_SHOWN_AT_ONCE = 300;
+
+/* The most names one search brings from the table on top of the loaded ones */
+const INV_NAMES_SEARCH_PAGE_SIZE = 200;
+
+/* How long the typing has to rest before the table is asked (in milliseconds) */
+const INV_NAMES_SEARCH_DELAY = 350;
+
+/* The year in front of a name is read out of its saved invoice, a few names at a time */
+const INV_NAMES_LABELS_AT_ONCE = 20;
+const INV_NAMES_LABEL_REQUESTS_AT_ONCE = 2;
+
+/* A list opened again sooner than this is not refreshed (in milliseconds) */
+const INV_NAMES_REFRESH_AFTER = 10000;
+
+/* A request without an answer is given up after this long, and a failed one is
+   tried again after each of these waits (in milliseconds) */
+const INV_NAMES_REQUEST_TIME_LIMIT = 20000;
+const INV_NAMES_RETRY_WAITS = [500, 1500, 3000, 6000];
+
+
+
+
+/* Runs a Supabase query until it succeeds, and only throws once every try has failed.
+   "buildQuery" is a function because every try needs a query of its own */
+const runInvNamesQuery = async (buildQuery) => {
+    for (let tryNumber = 0; ; tryNumber++) {
+        const requestStopper = new AbortController();
+        const requestTimer = setTimeout(() => requestStopper.abort(), INV_NAMES_REQUEST_TIME_LIMIT);
+        let queryError;
+
+        try {
+            const { data, error } = await buildQuery().abortSignal(requestStopper.signal);
+            if (!error) return data || [];
+            queryError = error;
+        } catch (error) {
+            queryError = error;
+        } finally {
+            clearTimeout(requestTimer);
+        }
+
+        if (tryNumber >= INV_NAMES_RETRY_WAITS.length) throw queryError;
+
+        console.warn('⚠️ A Supabase request failed, trying it again:', queryError);
+        await new Promise(waited => setTimeout(waited, INV_NAMES_RETRY_WAITS[tryNumber]));
+    }
+};
 
 
 
@@ -26,9 +85,9 @@ const INV_NAMES_BACKGROUND_PAGES_AT_ONCE = 3;
 /* ==========================================================================
    The animated "Loading Data" status
 
-   It stands in for the "No matching data found." text for as long as pages of
-   the table are still on their way, so a search never tells the user a name
-   does not exist while the page holding it has not arrived yet.
+   It stands in for the "No matching data found." text for as long as names are
+   still on their way, so a search never tells the user a name does not exist
+   before the table was really asked for it.
    ========================================================================== */
 
 const INV_NAMES_LOADING_INDICATOR_STYLE_ID = 'inv_names_loading_indicator_style';
@@ -161,37 +220,64 @@ const cleanInvoiceNameSearchText = (searchText) => searchText.replace(/^\d{2}__/
 
 
 
+/* Shown when the names could not be read even after trying again */
+const buildInvNamesLoadingFailedNote = (onTryAgain) => {
+    addInvNamesLoadingIndicatorStyle();
+
+    const failedNote = document.createElement('div');
+    failedNote.className = 'inv_names_loading_indicator';
+    failedNote.innerHTML = `
+        <span>Could not load all the data, please check the internet.</span>
+        <button type="button">Try again</button>
+    `;
+    failedNote.querySelector('button').onclick = onTryAgain;
+
+    return failedNote;
+};
+
+
+
+
 const createInvNamesLoader = ({
     tableName,                          // 'inv_tax_indo'
     contentColumn,                      // 'inv_tax_indo_content'
     orderColumn,                        // 'inv_tax_user_current_date' (newest first)
     containerId,                        // Where the <h3> names are appended
-    namesStore,                         // The array every loaded name is pushed into
+    namesStore,                         // The array holding every loaded name, newest first
     onNameClick,                        // What a click on a name does
     nameDataAttributes = {},            // Extra data attributes to set on every name
     buildNameLabel = null,              // (name, content) => the text shown for a name
     cleanSearchText = (searchText) => searchText,
+    decorateNameElement = () => {},     // Applies state that depends on the current page
     isActive = () => true,              // False while another list is using the container
     getSupabaseClient = () => supabase
 }) => {
 
-    const loaderState = {
-        offset: 0,
-        hasMore: true,
-        started: false,
-        firstPageLoaded: false,
-        /* False for as long as pages are still being fetched, which is what keeps
-           the "No matching data found." text away from a half filled array */
-        allNamesLoaded: false,
-        firstPageNames: [],
-        addedNames: new Set(),
-        nameLabels: new Map(),
-        nameElements: new Map()
-    };
+    /* The names, how each one is really saved, its shown text and its <h3> */
+    const storedNames = new Map();
+    const nameLabels = new Map();
+    const nameElements = new Map();
 
-    /* Resolves once every single name of the table sits in the array */
-    let resolveAllNamesLoaded = null;
-    let allNamesLoaded = new Promise(resolve => { resolveAllNamesLoaded = resolve; });
+    /* Where the loading of all the names stands */
+    let started = false;
+    let loadingRun = 0;                 // Tells an old loading apart from the one a reload started
+    let lastReadName = null;
+    let allNamesLoaded = false;
+    let loadingFailed = false;
+    let loadingAllNames = null;
+    let newestNamesReadAt = 0;
+
+    /* What the list is showing */
+    let listedNames = [];
+    let shownNamesCount = 0;
+
+    /* The last search the table itself has answered, and the last one it could not answer */
+    let searchTimer = null;
+    let answeredSearch = '';
+    let failedSearch = '';
+
+    const namesWaitingForLabel = new Set();
+    let runningLabelRequests = 0;
 
 
     const getContainer = () => document.getElementById(containerId);
@@ -205,17 +291,60 @@ const createInvNamesLoader = ({
 
 
     /* ======================================================================
+       Keeping the names
+       ====================================================================== */
+
+    /* Tells whether anything new came in. A name that was saved again moves up */
+    const storeFetchedNames = (rows) => {
+        let somethingChanged = false;
+
+        rows.forEach(row => {
+            const name = row.name?.trim();
+            if (!name) return;
+
+            const savedAt = row[orderColumn] || '';
+            const storedName = storedNames.get(name);
+
+            if (!storedName) {
+                /* The saved name can hold spaces around it, and it is only found with them */
+                const newName = { name, savedName: row.name, savedAt };
+                storedNames.set(name, newName);
+                namesStore.push(newName);
+                somethingChanged = true;
+            } else if (savedAt > storedName.savedAt) {
+                storedName.savedName = row.name;
+                storedName.savedAt = savedAt;
+                /* The invoice was changed, so its year has to be read again */
+                nameLabels.delete(name);
+                somethingChanged = true;
+            }
+        });
+
+        if (somethingChanged) {
+            namesStore.sort((a, b) => {
+                if (a.savedAt !== b.savedAt) return a.savedAt < b.savedAt ? 1 : -1;
+                return a.name < b.name ? -1 : 1;
+            });
+        }
+
+        return somethingChanged;
+    };
+
+
+
+
+    /* ======================================================================
        Showing the names
        ====================================================================== */
 
     /* Every name keeps the same <h3> for the whole session, so a re-render
        never loses what the user already selected */
     const getNameElement = (name) => {
-        const storedNameElement = loaderState.nameElements.get(name);
+        const storedNameElement = nameElements.get(name);
         if (storedNameElement) return storedNameElement;
 
         const nameElement = document.createElement("h3");
-        nameElement.textContent = loaderState.nameLabels.get(name) || name;
+        nameElement.appendChild(document.createTextNode(nameLabels.get(name) || name));
         nameElement.setAttribute('data-original-name', name);
 
         Object.entries(nameDataAttributes).forEach(([attributeName, attributeValue]) => {
@@ -226,85 +355,159 @@ const createInvNamesLoader = ({
             onNameClick(this);
         };
 
-        loaderState.nameElements.set(name, nameElement);
+        nameElements.set(name, nameElement);
         return nameElement;
     };
 
 
-    const showLoadingIndicator = () => {
-        const container = getContainer();
-        if (!container || container.querySelector('.inv_names_loading_indicator')) return;
+    /* What the search bar is asking for. A typed year ("26__0374") is kept apart,
+       because it belongs to the shown text and the saved names never hold it */
+    const readSearch = () => {
+        const searchText = (getSearchInput()?.value || '').trim();
 
-        container.appendChild(buildInvNamesLoadingIndicator());
+        return {
+            yearMark: buildNameLabel ? (searchText.match(/^\d{2}__/) || [''])[0] : '',
+            words: cleanSearchText(searchText).toLowerCase().split(/\s+/).filter(Boolean)
+        };
+    };
+
+    const getSearchKey = () => readSearch().words.join(' ');
+
+
+    /* Follows what is scrolled into view: a name still missing its year, or the end of the
+       shown names when there are more of them to show */
+    let listObserver = null;
+
+    const observeInList = (element) => {
+        if (!listObserver) {
+            listObserver = new IntersectionObserver(entries => {
+                const seenElements = entries.filter(entry => entry.isIntersecting).map(entry => entry.target);
+
+                seenElements.filter(seenElement => seenElement.tagName === 'H3').forEach(nameElement => {
+                    listObserver.unobserve(nameElement);
+                    namesWaitingForLabel.add(nameElement.getAttribute('data-original-name'));
+                });
+                loadWaitingNameLabels();
+
+                if (seenElements.some(seenElement => seenElement.tagName !== 'H3' && seenElement.isConnected)) showMoreNames();
+            }, { root: getContainer(), rootMargin: '400px 0px' });
+        }
+
+        listObserver.observe(element);
     };
 
 
-    /* Renders a fixed set of names (the first page, or the search results) */
-    const renderNames = (names) => {
-        const container = getContainer();
-        if (!container) return;
-
-        container.innerHTML = '';
-
-        if (names.length === 0) {
-            /* Nothing matched, but pages are still arriving, so the name the user is
-               after may simply not be in the array yet. The search runs again on its
-               own once the last page lands, and only then can the miss be reported */
-            if (!loaderState.allNamesLoaded) {
-                showLoadingIndicator();
-                return;
-            }
-
-            container.insertAdjacentHTML('beforeend', '<p>No matching data found.</p>');
-            return;
+    /* What stands after the last shown name: a mark that brings the next names once it is
+       scrolled to, or the status of the loading, or the answer that nothing was found */
+    const buildListEnd = () => {
+        if (shownNamesCount < listedNames.length) {
+            const nextNamesMark = document.createElement('div');
+            nextNamesMark.style.cssText = 'width: 100%; height: 1px;';
+            return nextNamesMark;
         }
 
-        const namesFragment = document.createDocumentFragment();
+        const tryAgain = () => {
+            failedSearch = '';
+            loadAllNames();
+            askTableForSearch();
+            showListEnd();
+        };
 
-        names.forEach(name => {
+        if (!allNamesLoaded && !loadingFailed) return buildInvNamesLoadingIndicator();
+
+        const searchKey = getSearchKey();
+        const isSearchAnswered = searchKey !== '' && searchKey === answeredSearch;
+
+        /* Nothing was found in the loaded names, but the table was not asked yet */
+        if (listedNames.length === 0 && searchKey !== '' && !isSearchAnswered) {
+            return searchKey === failedSearch ? buildInvNamesLoadingFailedNote(tryAgain) : buildInvNamesLoadingIndicator();
+        }
+
+        if (loadingFailed && !isSearchAnswered) return buildInvNamesLoadingFailedNote(tryAgain);
+
+        if (listedNames.length === 0) {
+            const nothingFoundText = document.createElement('p');
+            nothingFoundText.textContent = getSearchInput()?.value.trim() ? 'No matching data found.' : 'No data found.';
+            return nothingFoundText;
+        }
+
+        return null;
+    };
+
+
+    const showListEnd = () => {
+        const container = getContainer();
+        if (!container || !isActive()) return;
+
+        container.querySelectorAll('.inv_names_list_end_class').forEach(oldListEnd => oldListEnd.remove());
+
+        const listEnd = buildListEnd();
+        if (!listEnd) return;
+
+        listEnd.classList.add('inv_names_list_end_class');
+        container.appendChild(listEnd);
+
+        if (shownNamesCount < listedNames.length) observeInList(listEnd);
+    };
+
+
+    const showMoreNames = () => {
+        const container = getContainer();
+        if (!container || !isActive()) return;
+
+        const namesFragment = document.createDocumentFragment();
+        const nextNames = listedNames.slice(shownNamesCount, shownNamesCount + INV_NAMES_SHOWN_AT_ONCE);
+
+        nextNames.forEach(name => {
             const nameElement = getNameElement(name);
-            /* The shared search bar hides the names it filters out, so show it again */
-            nameElement.style.display = '';
+            decorateNameElement(nameElement, name);
             namesFragment.appendChild(nameElement);
         });
 
+        container.querySelectorAll('.inv_names_list_end_class').forEach(oldListEnd => oldListEnd.remove());
         container.appendChild(namesFragment);
+        shownNamesCount += nextNames.length;
+
+        if (buildNameLabel) {
+            nextNames.filter(name => !nameLabels.has(name)).forEach(name => observeInList(nameElements.get(name)));
+        }
+
+        showListEnd();
     };
 
 
-    /* Filters the array that was filled in the background instead of asking Supabase again */
+    /* Shows the names the search bar is asking for (all of them when it is empty) */
     const applySearchFilter = () => {
-        if (!isActive()) return;
-
         const container = getContainer();
-        const searchInput = getSearchInput();
-        if (!container || !searchInput) return;
+        if (!container || !isActive()) return;
 
-        if (!loaderState.firstPageLoaded) {
-            container.innerHTML = '';
-            showLoadingIndicator();
-            return;
-        }
+        const { yearMark, words } = readSearch();
 
-        const searchWords = cleanSearchText(searchInput.value.trim()).toLowerCase().split(/\s+/).filter(Boolean);
-
-        if (searchWords.length === 0) {
-            renderNames(loaderState.firstPageNames);
-            return;
-        }
-
-        const matchingNames = [];
-
-        namesStore.forEach(row => {
-            const name = row.name || '';
+        const wantedNames = namesStore.filter(({ name }) => {
             const lowerCasedName = name.toLowerCase();
+            if (!words.every(word => lowerCasedName.includes(word))) return false;
 
-            if (searchWords.every(searchWord => lowerCasedName.includes(searchWord))) {
-                matchingNames.push(name);
-            }
-        });
+            /* A name whose year is not known yet stays until its year is read */
+            return !yearMark || !nameLabels.has(name) || nameLabels.get(name).startsWith(yearMark);
+        }).map(({ name }) => name);
 
-        renderNames(matchingNames);
+        /* Names that only joined the end of the list leave the shown ones (and the
+           scrolling of the user) alone */
+        const isSameStart = shownNamesCount > 0
+            && nameElements.get(listedNames[0])?.parentElement === container
+            && listedNames.slice(0, shownNamesCount).every((name, index) => name === wantedNames[index]);
+
+        listedNames = wantedNames;
+
+        if (isSameStart) {
+            showListEnd();
+            return;
+        }
+
+        listObserver?.disconnect();
+        container.innerHTML = '';
+        shownNamesCount = 0;
+        showMoreNames();
     };
 
 
@@ -313,13 +516,14 @@ const createInvNamesLoader = ({
         const searchInput = getSearchInput();
         if (searchInput) searchInput.value = '';
 
+        shownNamesCount = 0;
         applySearchFilter();
     };
 
 
     /* Puts every name back to the unselected look (the hidden ones too) */
     const clearSelection = () => {
-        loaderState.nameElements.forEach(nameElement => {
+        nameElements.forEach(nameElement => {
             nameElement.style.backgroundColor = 'white';
             nameElement.style.color = 'black';
         });
@@ -332,171 +536,246 @@ const createInvNamesLoader = ({
        Fetching the names
        ====================================================================== */
 
-    /* Newest first, with the name as a tiebreaker so equal times still page deterministically.
-       The saved content only comes along when the shown text is built out of it */
-    const fetchNamesPage = (offset, pageSize) => getSupabaseClient()
-        .from(tableName)
-        .select(buildNameLabel ? `name, ${contentColumn}` : 'name')
-        .order(orderColumn, { ascending: false })
-        .order('name', { ascending: true })
-        .range(offset, offset + pageSize - 1);
+    const selectNames = () => getSupabaseClient().from(tableName).select(`name, ${orderColumn}`);
 
 
-    const storeFetchedNames = (rows) => {
-        const addedNames = [];
+    /* The newest names, so the list has something to show right away. It runs again when
+       the list is opened later on, to bring what was saved in the meantime */
+    const loadNewestNames = async () => {
+        const run = loadingRun;
+        newestNamesReadAt = Date.now();
 
-        rows.forEach(row => {
-            const name = row.name?.trim();
-            if (!name || loaderState.addedNames.has(name)) return;
+        try {
+            const rows = await runInvNamesQuery(() => selectNames()
+                .order(orderColumn, { ascending: false })
+                .limit(INV_NAMES_NEWEST_PAGE_SIZE));
 
-            loaderState.addedNames.add(name);
-
-            /* Reading the content is expensive, so the shown text is built once here
-               (at fetch time) and the content itself is dropped right after */
-            if (buildNameLabel) loaderState.nameLabels.set(name, buildNameLabel(name, row[contentColumn]));
-
-            namesStore.push({ name });
-            addedNames.push(name);
-        });
-
-        return addedNames;
+            if (run === loadingRun && storeFetchedNames(rows)) applySearchFilter();
+        } catch (error) {
+            /* The loading of all the names reads these too, and it reports the failure */
+            console.error(`❌ Error fetching the newest names of "${tableName}" from Supabase:`, error);
+        }
     };
 
 
-    const loadFirstPage = async () => {
-        if (isActive()) {
-            const container = getContainer();
-            if (container) container.innerHTML = '';
-            showLoadingIndicator();
-        }
+    /* Reads every name of the table. Answers true once all of them are here, or false when
+       it had to give up, and calling it again then goes on from the last name it read */
+    const loadAllNames = () => {
+        if (loadingAllNames) return loadingAllNames;
 
-        const { data, error } = await fetchNamesPage(0, INV_NAMES_FIRST_PAGE_SIZE);
+        const run = loadingRun;
+        loadingFailed = false;
 
-        if (error) {
-            console.error(`❌ Error fetching the saved names of "${tableName}" from Supabase:`, error);
+        const readEveryPage = async () => {
+            try {
+                while (true) {
+                    const rows = await runInvNamesQuery(() => {
+                        const namesLeft = lastReadName === null ? selectNames() : selectNames().gt('name', lastReadName);
+                        return namesLeft.order('name', { ascending: true }).limit(INV_NAMES_PAGE_SIZE);
+                    });
 
-            if (isActive()) {
-                const container = getContainer();
-                if (container) container.innerHTML = '<p>Could not load the data, please try again.</p>';
+                    /* A reload started meanwhile, so its answer is the one that counts */
+                    if (run !== loadingRun) return loadAllNames();
+
+                    /* Only an empty page ends the loading, a short one can just be a limit of the server */
+                    if (rows.length === 0) break;
+
+                    lastReadName = rows[rows.length - 1].name;
+                    if (storeFetchedNames(rows)) applySearchFilter();
+                }
+
+                allNamesLoaded = true;
+            } catch (error) {
+                if (run !== loadingRun) return loadAllNames();
+
+                console.error(`❌ Error fetching the saved names of "${tableName}" from Supabase:`, error);
+                loadingFailed = true;
+                loadingAllNames = null;
             }
-            return;
+
+            applySearchFilter();
+            return allNamesLoaded;
+        };
+
+        loadingAllNames = readEveryPage();
+        return loadingAllNames;
+    };
+
+
+    /* Asks the table itself for what is typed in the search bar */
+    const askTableForSearch = async () => {
+        const { words } = readSearch();
+        const searchKey = words.join(' ');
+        if (!searchKey || searchKey === answeredSearch) return;
+
+        const run = loadingRun;
+        let isAnswered = false;
+
+        try {
+            const rows = await runInvNamesQuery(() => words
+                .reduce((query, word) => query.ilike('name', `%${word.replace(/[\\%_]/g, '\\$&')}%`), selectNames())
+                .order(orderColumn, { ascending: false })
+                .limit(INV_NAMES_SEARCH_PAGE_SIZE));
+
+            if (run !== loadingRun) return;
+
+            storeFetchedNames(rows);
+            isAnswered = true;
+        } catch (error) {
+            console.error(`❌ Error searching "${tableName}" in Supabase:`, error);
         }
 
-        const rows = data || [];
-        loaderState.offset = rows.length;
-        loaderState.hasMore = rows.length === INV_NAMES_FIRST_PAGE_SIZE;
-        loaderState.firstPageNames = loaderState.firstPageNames.concat(storeFetchedNames(rows));
-        loaderState.firstPageLoaded = true;
+        /* The search bar may be asking for something else by now */
+        if (searchKey === getSearchKey()) {
+            answeredSearch = isAnswered ? searchKey : '';
+            failedSearch = isAnswered ? '' : searchKey;
+        }
 
         applySearchFilter();
     };
 
 
-    /* Keeps pulling the older pages into the array after the newest page is already on
-       screen, purely so the search bar can match against every saved name.
-       These names are never appended to the visible list */
-    const loadRemainingNamesInBackground = async () => {
-        while (loaderState.hasMore) {
-            /* The pages are asked for together, but they are read in their own order */
-            const pageOffsets = [];
-            for (let pageNumber = 0; pageNumber < INV_NAMES_BACKGROUND_PAGES_AT_ONCE; pageNumber++) {
-                pageOffsets.push(loaderState.offset + (pageNumber * INV_NAMES_BACKGROUND_PAGE_SIZE));
+    /* Reads the invoices of the names in view, only to show their year in front of them.
+       A year that could not be read is tried again the next time its name is shown */
+    const loadWaitingNameLabels = async () => {
+        if (namesWaitingForLabel.size === 0 || runningLabelRequests >= INV_NAMES_LABEL_REQUESTS_AT_ONCE) return;
+
+        const run = loadingRun;
+        const names = [...namesWaitingForLabel].slice(0, INV_NAMES_LABELS_AT_ONCE);
+        names.forEach(name => namesWaitingForLabel.delete(name));
+
+        runningLabelRequests++;
+        /* The rest of the waiting names do not have to wait for this request */
+        loadWaitingNameLabels();
+
+        try {
+            /* Every name is put in quotes, so the commas and the brackets in it are part of it */
+            const quotedNames = names.map(name =>
+                `"${(storedNames.get(name)?.savedName || name).replace(/[\\"]/g, '\\$&')}"`);
+
+            const rows = await runInvNamesQuery(() => getSupabaseClient()
+                .from(tableName)
+                .select(`name, ${contentColumn}`)
+                .filter('name', 'in', `(${quotedNames.join(',')})`));
+
+            if (run === loadingRun) {
+                rows.forEach(row => {
+                    const name = row.name.trim();
+                    const nameLabel = buildNameLabel(name, row[contentColumn]);
+                    nameLabels.set(name, nameLabel);
+
+                    /* Only the text is changed, the order number of a selected name stays on it */
+                    const nameElement = nameElements.get(name);
+                    if (nameElement) nameElement.firstChild.nodeValue = nameLabel;
+                });
+
+                if (readSearch().yearMark) applySearchFilter();
             }
-
-            const fetchedPages = await Promise.all(pageOffsets.map(
-                pageOffset => fetchNamesPage(pageOffset, INV_NAMES_BACKGROUND_PAGE_SIZE)
-            ));
-
-            loaderState.offset += pageOffsets.length * INV_NAMES_BACKGROUND_PAGE_SIZE;
-
-            let addedNamesCount = 0;
-
-            for (const { data, error } of fetchedPages) {
-                if (error) {
-                    console.error(`❌ Error fetching the saved names of "${tableName}" from Supabase:`, error);
-                    loaderState.hasMore = false;
-                    break;
-                }
-
-                const rows = data || [];
-                addedNamesCount += storeFetchedNames(rows).length;
-
-                /* A page that is not full means the table has no more rows left */
-                if (rows.length < INV_NAMES_BACKGROUND_PAGE_SIZE) loaderState.hasMore = false;
-            }
-
-            const searchInput = getSearchInput();
-            if (addedNamesCount > 0 && searchInput && searchInput.value.trim()) {
-                /* A search is running, so the names that just arrived have to join the results */
-                applySearchFilter();
-            }
+        } catch (error) {
+            console.error(`❌ Error fetching the years of the names of "${tableName}" from Supabase:`, error);
         }
 
-        loaderState.allNamesLoaded = true;
-
-        /* The array is complete now, so a list that is still showing the animated status
-           has to be rendered one last time to settle on its real answer */
-        if (getContainer()?.querySelector('.inv_names_loading_indicator')) applySearchFilter();
-
-        resolveAllNamesLoaded();
+        runningLabelRequests--;
+        loadWaitingNameLabels();
     };
 
 
-    const start = async () => {
-        if (loaderState.started) return;
-        loaderState.started = true;
+    const start = () => {
+        if (started) return;
+        started = true;
 
-        await loadFirstPage();
-        loadRemainingNamesInBackground();
+        applySearchFilter();
+        loadNewestNames();
+        return loadAllNames();
     };
 
 
     /* Reads the saved content of one name only when it is really needed */
     const fetchContentForName = async (name) => {
-        const { data, error } = await getSupabaseClient()
-            .from(tableName)
-            .select(contentColumn)
-            .eq('name', name)
-            .limit(1);
+        try {
+            /* The same name can be saved twice, and the last saved one is the wanted one */
+            const rows = await runInvNamesQuery(() => getSupabaseClient()
+                .from(tableName)
+                .select(contentColumn)
+                .eq('name', storedNames.get(name)?.savedName || name)
+                .order(orderColumn, { ascending: false })
+                .limit(1));
 
-        if (error) {
+            return rows[0]?.[contentColumn]?.trim() || null;
+        } catch (error) {
             console.error(`❌ Error fetching the saved content of "${name}" from Supabase:`, error);
             return null;
         }
-
-        return data?.[0]?.[contentColumn]?.trim() || null;
     };
 
 
     /* Fetches the whole table again (used after a new invoice was saved) */
-    const reload = async () => {
-        loaderState.offset = 0;
-        loaderState.hasMore = true;
-        loaderState.started = false;
-        loaderState.firstPageLoaded = false;
-        loaderState.allNamesLoaded = false;
-        loaderState.firstPageNames = [];
-        loaderState.addedNames.clear();
-        loaderState.nameLabels.clear();
+    const reload = () => {
+        loadingRun++;
+        started = false;
+        lastReadName = null;
+        allNamesLoaded = false;
+        loadingFailed = false;
+        loadingAllNames = null;
+        listedNames = [];
+        shownNamesCount = 0;
+        answeredSearch = '';
+        failedSearch = '';
+        storedNames.clear();
+        nameLabels.clear();
         /* The shown text is built again, so the names are built again too */
-        loaderState.nameElements.clear();
+        nameElements.clear();
+        namesWaitingForLabel.clear();
         namesStore.length = 0;
 
-        allNamesLoaded = new Promise(resolve => { resolveAllNamesLoaded = resolve; });
-
-        await start();
+        return start();
     };
 
 
 
 
-    /* The search bar filters the names of whichever list is using the container */
     const searchInput = getSearchInput();
     if (searchInput) {
-        searchInput.addEventListener('input', applySearchFilter);
+        searchInput.addEventListener('input', (event) => {
+            if (!isActive()) return;
+
+            /* The other search bars of the page hide the options that do not hold the typed
+               text. This list is already filtered, and that would hide the names whose year
+               is still on its way */
+            event.stopImmediatePropagation();
+
+            /* Only the search on screen counts as answered, so typing it again asks again */
+            if (getSearchKey() !== answeredSearch) answeredSearch = '';
+
+            applySearchFilter();
+            if (loadingFailed) loadAllNames();
+
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(askTableForSearch, INV_NAMES_SEARCH_DELAY);
+        });
     } else {
         console.error(`❌ Could not find the search bar of #${containerId}`);
     }
+
+
+    /* Opening the list goes on with a loading that failed, and brings what is new */
+    const refreshOpenedList = () => {
+        if (!started || !isActive()) return;
+
+        if (loadingFailed) {
+            loadAllNames();
+            showListEnd();
+        }
+        if (Date.now() - newestNamesReadAt > INV_NAMES_REFRESH_AFTER) loadNewestNames();
+    };
+
+    if (getContainer()) {
+        new IntersectionObserver(entries => {
+            if (entries[entries.length - 1].isIntersecting) refreshOpenedList();
+        }).observe(getContainer());
+    }
+
+    window.addEventListener('online', refreshOpenedList);
 
 
     return {
@@ -506,7 +785,8 @@ const createInvNamesLoader = ({
         clearSelection,
         applySearchFilter,
         fetchContentForName,
-        getAllNameElements: () => [...loaderState.nameElements.values()],
-        whenAllNamesLoaded: () => allNamesLoaded
+        getAllNameElements: () => [...nameElements.values()],
+        /* Answers false when some names could not be loaded even after trying again */
+        whenAllNamesLoaded: loadAllNames
     };
 };

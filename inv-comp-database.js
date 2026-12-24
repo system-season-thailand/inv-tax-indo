@@ -182,8 +182,9 @@ const getInvTaxNumberSequenceFromInvComp = (importedInvCompDiv) => {
    The last part of the number keeps running over all the months of the same year */
 const getNextInvTaxNumberSequence = async (invNumberYearStart) => {
     /* The inv tax names are loaded page by page, so the last used number is
-       only known once the background loading is over */
-    await invTaxNamesLoader.whenAllNamesLoaded();
+       only known once the background loading is over. Without all of them the
+       number could already be taken, so it is left to be typed by hand */
+    if (!await invTaxNamesLoader.whenAllNamesLoaded()) return '';
 
     const escapedStart = invNumberYearStart.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
     const startPattern = new RegExp(`^${escapedStart}[IVX]+-(\\d+)`, 'i');
@@ -228,6 +229,7 @@ const buildInvTaxNumberFromInvComp = async (importedInvCompDiv) => {
        free number of the year */
     const invNumberSequence = getInvTaxNumberSequenceFromInvComp(importedInvCompDiv)
         || await getNextInvTaxNumberSequence(invNumberYearStart);
+    if (!invNumberSequence) return '';
 
     return `${invNumberYearStart}${convertToRoman(month)}-${invNumberSequence}`;
 };
